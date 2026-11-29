@@ -72,3 +72,19 @@ func TestInconsistentEditionIdentityWithholdsValidReceipt(t *testing.T) {
 		t.Fatal("unexpected approval of mismatched edition key")
 	}
 }
+
+func TestCollectorProvenanceRequiresExactCleanCommit(t *testing.T) {
+	previous := sourceCommit
+	t.Cleanup(func() { sourceCommit = previous })
+	sourceCommit = strings.Repeat("a", 40)
+	got := collectorProvenance()
+	if !got.Pinned || got.SourceCommit != sourceCommit ||
+		got.Schema != "statground.book.open-library-collector-provenance.v1" {
+		t.Fatalf("unexpected pinned provenance: %+v", got)
+	}
+	sourceCommit = "not-a-commit"
+	got = collectorProvenance()
+	if got.Pinned && got.SourceCommit == sourceCommit {
+		t.Fatalf("malformed linker provenance accepted: %+v", got)
+	}
+}
