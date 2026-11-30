@@ -72,6 +72,7 @@ type receipt struct {
 	CatalogSample   string   `json:"catalog_sample"`
 	CatalogSource   string   `json:"catalog_source,omitempty"`
 	CatalogISBNs    int      `json:"catalog_isbn_count"`
+	CatalogScope    string   `json:"catalog_scope_sha256,omitempty"`
 	RowsScanned     int      `json:"rows_scanned"`
 	Editions        int      `json:"matched_editions"`
 	RequestedISBNs  []string `json:"requested_isbn_13"`
@@ -208,13 +209,33 @@ func allowedSource(url *url.URL) bool {
 		(host == "openlibrary.org" || host == "archive.org" || strings.HasSuffix(host, ".archive.org"))
 }
 
-func capture(dir, input, requestedSitemap string, probe bool) error {
-	if requestedSitemap != "" && !catalogPart.MatchString(requestedSitemap) {
+func capture(dir, input, requestedSitemap string, profile catalogProfile, expectedScope string, probe bool) error {
+	if requestedSitemap != "" && !profile.part.MatchString(requestedSitemap) {
 		return fmt.Errorf("invalid book sitemap path")
 	}
-	seen, err := candidates(input)
-	if err != nil {
-		return err
+	seen := make(map[string]bool)
+	if strings.TrimSpace(input) != "" || requestedSitemap == "" {
+		var err error
+		seen, err = candidates(input)
+		if err != nil {
+			return err
+		}
+	}
+	// A pinned catalog scope is checked before starting the monthly dump transfer.
+	catalogAddress := ""
+	var catalogISBNs map[string]bool
+	if expectedScope != "" {
+		if requestedSitemap == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(expectedScope) {
+			return fmt.Errorf("invalid catalog scope pin")
+		}
+		var err error
+		catalogAddress, catalogISBNs, err = profile.currentISBNs(time.Time{}, requestedSitemap)
+		if err != nil {
+			return err
+		}
+		if _, scope := catalogScope(catalogISBNs); scope != expectedScope {
+			return fmt.Errorf("current catalog ISBN sample differs from the reviewed scope")
+		}
 	}
 	client := &http.Client{
 		Timeout: 165 * time.Minute,
@@ -272,14 +293,19 @@ func capture(dir, input, requestedSitemap string, probe bool) error {
 		RequestedISBNs: make([]string, 0, len(seen)), MatchedISBNs: []string{},
 		CollectorCommit: collectorProvenance().SourceCommit,
 	}
-	address, catalogISBNs, err := currentCatalogISBNs(snapshotDate, requestedSitemap)
+	if catalogAddress == "" {
+		catalogAddress, catalogISBNs, err = profile.currentISBNs(snapshotDate, requestedSitemap)
+	}
 	if err != nil {
 		if requestedSitemap != "" {
 			return fmt.Errorf("explicit book sitemap: %w", err)
 		}
 		report.CatalogSample = "unavailable"
 	} else {
-		report.CatalogSample, report.CatalogSource, report.CatalogISBNs = "sampled", address, len(catalogISBNs)
+		report.CatalogSample, report.CatalogSource, report.CatalogISBNs = "sampled", catalogAddress, len(catalogISBNs)
+		if expectedScope != "" {
+			report.CatalogScope = expectedScope
+		}
 		for isbn := range catalogISBNs {
 			seen[isbn] = false
 		}
@@ -343,6 +369,9 @@ func main() {
 	probe := flag.Bool("probe", false, "verify a small source prefix without capturing editions")
 	isbns := flag.String("isbns", "", "additional comma-separated ISBNs")
 	sitemap := flag.String("catalog-sitemap", "", "an exact detail sitemap path from the public book index")
+	profileName := flag.String("catalog-profile", "statground", "catalog profile: statground or mirtype-en")
+	discover := flag.Bool("catalog-discovery", false, "write a receipt for a reviewed public sitemap sample")
+	catalogPin := flag.String("catalog-scope-sha256", "", "expected SHA-256 of the sorted, newline-delimited catalog sample")
 	seed := flag.String("seed", "cmd/open_library_inbound/isbn-seeds.txt", "path to reviewed ISBN candidates")
 	output := flag.String("output", "open-library-inbound", "new directory for capture output")
 	flag.Parse()
@@ -353,9 +382,25 @@ func main() {
 		}
 		return
 	}
-	data, err := os.ReadFile(*seed)
-	if err == nil {
-		err = capture(*output, string(data)+"\n"+*isbns, *sitemap, *probe)
+	var err error
+	profile, exists := catalogProfiles[*profileName]
+	switch {
+	case !exists:
+		err = fmt.Errorf("unknown catalog profile")
+	case *discover:
+		err = discoverCatalog(*output, *profileName, *sitemap, profile)
+	case *profileName == "mirtype-en":
+		if *catalogPin == "" || *isbns != "" {
+			err = fmt.Errorf("MirType capture requires an exact catalog scope without extra ISBNs")
+		} else {
+			err = capture(*output, "", *sitemap, profile, *catalogPin, *probe)
+		}
+	default:
+		var data []byte
+		data, err = os.ReadFile(*seed)
+		if err == nil {
+			err = capture(*output, string(data)+"\n"+*isbns, *sitemap, profile, *catalogPin, *probe)
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

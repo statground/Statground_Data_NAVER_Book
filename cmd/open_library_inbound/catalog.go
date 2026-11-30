@@ -1,30 +1,52 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"statground_naver_book_go/internal/bookmodel"
 )
 
 const (
-	catalogIndex = "https://www.statground.net/sitemap_book_index.xml"
 	catalogLimit = 96
 	sitemapNS    = "http://www.sitemaps.org/schemas/sitemap/0.9"
 )
 
-var catalogPart = regexp.MustCompile(`^/sitemap_book(?:_[0-9]+)?\.xml$`)
-var catalogDetail = regexp.MustCompile(`^/ko/workbench/book/details/([0-9]{13})/$`)
+type catalogProfile struct {
+	host   string
+	index  string
+	part   *regexp.Regexp
+	detail *regexp.Regexp
+}
 
-func catalogPath(value string) string {
+var catalogProfiles = map[string]catalogProfile{
+	"statground": {
+		host: "www.statground.net", index: "/sitemap_book_index.xml",
+		part:   regexp.MustCompile(`^/sitemap_book(?:_[0-9]+)?\.xml$`),
+		detail: regexp.MustCompile(`^/ko/workbench/book/details/([0-9]{13})/$`),
+	},
+	"mirtype-en": {
+		host: "www.mirtype.com", index: "/sitemap_books_index.xml",
+		part:   regexp.MustCompile(`^/sitemap_books_en(?:_[0-9]+)?\.xml$`),
+		detail: regexp.MustCompile(`^/books/en/([0-9]{13})/$`),
+	},
+}
+
+func (profile catalogProfile) path(value string) string {
 	location, err := url.Parse(value)
-	if err != nil || location.Scheme != "https" || location.Host != "www.statground.net" ||
+	if err != nil || location.Scheme != "https" || location.Host != profile.host ||
 		location.User != nil || location.RawQuery != "" || location.Fragment != "" {
 		return ""
 	}
@@ -68,13 +90,13 @@ func catalogLocations(client *http.Client, address, root, entry string, budget i
 	}
 }
 
-func chooseCatalogPart(parts []string, snapshot time.Time, requested string) (string, error) {
+func (profile catalogProfile) choosePart(parts []string, snapshot time.Time, requested string) (string, error) {
 	if len(parts) == 0 {
 		return "", fmt.Errorf("public book sitemap index has no eligible paths")
 	}
 	if requested != "" {
 		for _, address := range parts {
-			if catalogPath(address) == requested {
+			if profile.path(address) == requested {
 				return address, nil
 			}
 		}
@@ -85,7 +107,10 @@ func chooseCatalogPart(parts []string, snapshot time.Time, requested string) (st
 	return parts[(snapshot.Year()*12+int(snapshot.Month())-1)%len(parts)], nil
 }
 
-func currentCatalogISBNs(snapshot time.Time, requested string) (string, map[string]bool, error) {
+func (profile catalogProfile) currentISBNs(snapshot time.Time, requested string) (string, map[string]bool, error) {
+	if requested != "" && !profile.part.MatchString(requested) {
+		return "", nil, fmt.Errorf("invalid book sitemap path")
+	}
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -93,21 +118,21 @@ func currentCatalogISBNs(snapshot time.Time, requested string) (string, map[stri
 		},
 	}
 	var parts []string
-	if err := catalogLocations(client, catalogIndex, "sitemapindex", "sitemap", 256<<10, func(location string) bool {
-		if catalogPart.MatchString(catalogPath(location)) {
+	if err := catalogLocations(client, "https://"+profile.host+profile.index, "sitemapindex", "sitemap", 256<<10, func(location string) bool {
+		if profile.part.MatchString(profile.path(location)) {
 			parts = append(parts, location)
 		}
 		return false
 	}); err != nil {
 		return "", nil, err
 	}
-	address, err := chooseCatalogPart(parts, snapshot, requested)
+	address, err := profile.choosePart(parts, snapshot, requested)
 	if err != nil {
 		return "", nil, err
 	}
 	isbns := make(map[string]bool)
 	if err := catalogLocations(client, address, "urlset", "url", 1<<20, func(location string) bool {
-		match := catalogDetail.FindStringSubmatch(catalogPath(location))
+		match := profile.detail.FindStringSubmatch(profile.path(location))
 		if len(match) == 2 && bookmodel.NormalizeISBN(match[1]).Valid {
 			isbns[match[1]] = false
 		}
@@ -119,4 +144,41 @@ func currentCatalogISBNs(snapshot time.Time, requested string) (string, map[stri
 		return "", nil, fmt.Errorf("public book sitemap contains no valid ISBNs")
 	}
 	return address, isbns, nil
+}
+
+func discoverCatalog(dir, name, requested string, profile catalogProfile) error {
+	if requested == "" {
+		return fmt.Errorf("catalog discovery requires an indexed sitemap path")
+	}
+	address, isbns, err := profile.currentISBNs(time.Time{}, requested)
+	if err != nil {
+		return err
+	}
+	keys, checksum := catalogScope(isbns)
+	document := struct {
+		Schema          string   `json:"schema"`
+		Catalog         string   `json:"catalog_profile"`
+		Source          string   `json:"catalog_source"`
+		ISBNs           []string `json:"requested_isbn_13"`
+		ScopeSHA256     string   `json:"scope_sha256"`
+		CollectorCommit string   `json:"collector_commit"`
+	}{"statground.book.open-library-catalog-discovery.v1", name, address, keys, checksum, collectorProvenance().SourceCommit}
+	blob, err := json.MarshalIndent(document, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "receipt.json"), append(blob, '\n'), 0600)
+}
+
+func catalogScope(isbns map[string]bool) ([]string, string) {
+	keys := make([]string, 0, len(isbns))
+	for isbn := range isbns {
+		keys = append(keys, isbn)
+	}
+	slices.Sort(keys)
+	sum := sha256.Sum256([]byte(strings.Join(keys, "\n") + "\n"))
+	return keys, hex.EncodeToString(sum[:])
 }

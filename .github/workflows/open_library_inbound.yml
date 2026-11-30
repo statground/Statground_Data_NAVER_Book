@@ -49,16 +49,32 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           PROBE: ${{ (github.event_name == 'push' && github.ref_type == 'branch') || inputs.probe }}
         run: |
+          CATALOG_PROFILE=statground
+          CATALOG_DISCOVERY=false
+          CATALOG_SCOPE_SHA256=
           if [[ "$REF_TYPE" == tag && "$REF_NAME" == open-library-editions-capture-catalog-* ]]; then
             if [[ ! "$REF_NAME" =~ ^open-library-editions-capture-catalog-([1-9][0-9]{0,2})-[0-9]{8}(-[a-z0-9]+)?$ ]]; then
               echo "Invalid Open Library catalog capture tag" >&2
               exit 1
             fi
             CATALOG_SITEMAP="/sitemap_book_${BASH_REMATCH[1]}.xml"
+          elif [[ "$REF_TYPE" == tag && "$REF_NAME" == open-library-editions-capture-mirtype-* ]]; then
+            CATALOG_PROFILE=mirtype-en
+            CATALOG_SITEMAP=/sitemap_books_en.xml
+            if [[ "$REF_NAME" =~ ^open-library-editions-capture-mirtype-en-discovery-[0-9]{8}$ ]]; then
+              CATALOG_DISCOVERY=true
+            elif [[ "$REF_NAME" =~ ^open-library-editions-capture-mirtype-en-full-[0-9]{8}-([0-9a-f]{64})$ ]]; then
+              CATALOG_SCOPE_SHA256="${BASH_REMATCH[1]}"
+            else
+              echo "Invalid Open Library MirType capture tag" >&2
+              exit 1
+            fi
           fi
           go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/open-library-collector" ./cmd/open_library_inbound
           "$RUNNER_TEMP/open-library-collector" \
             -probe="${PROBE:-false}" -isbns "$EXTRA_ISBNS" -catalog-sitemap "$CATALOG_SITEMAP" \
+            -catalog-profile "$CATALOG_PROFILE" -catalog-discovery="$CATALOG_DISCOVERY" \
+            -catalog-scope-sha256 "$CATALOG_SCOPE_SHA256" \
             -output "$RUNNER_TEMP/open-library-inbound"
           cat "$RUNNER_TEMP/open-library-inbound/receipt.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Retain verified Open Library source records and receipt
