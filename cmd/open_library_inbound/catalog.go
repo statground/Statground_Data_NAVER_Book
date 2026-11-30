@@ -68,7 +68,24 @@ func catalogLocations(client *http.Client, address, root, entry string, budget i
 	}
 }
 
-func currentCatalogISBNs(snapshot time.Time) (string, map[string]bool, error) {
+func chooseCatalogPart(parts []string, snapshot time.Time, requested string) (string, error) {
+	if len(parts) == 0 {
+		return "", fmt.Errorf("public book sitemap index has no eligible paths")
+	}
+	if requested != "" {
+		for _, address := range parts {
+			if catalogPath(address) == requested {
+				return address, nil
+			}
+		}
+		return "", fmt.Errorf("requested book sitemap is absent from the public index")
+	}
+	slices.Sort(parts)
+	parts = slices.Compact(parts)
+	return parts[(snapshot.Year()*12+int(snapshot.Month())-1)%len(parts)], nil
+}
+
+func currentCatalogISBNs(snapshot time.Time, requested string) (string, map[string]bool, error) {
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -84,12 +101,10 @@ func currentCatalogISBNs(snapshot time.Time) (string, map[string]bool, error) {
 	}); err != nil {
 		return "", nil, err
 	}
-	if len(parts) == 0 {
-		return "", nil, fmt.Errorf("public book sitemap index has no eligible paths")
+	address, err := chooseCatalogPart(parts, snapshot, requested)
+	if err != nil {
+		return "", nil, err
 	}
-	slices.Sort(parts)
-	parts = slices.Compact(parts)
-	address := parts[(snapshot.Year()*12+int(snapshot.Month())-1)%len(parts)]
 	isbns := make(map[string]bool)
 	if err := catalogLocations(client, address, "urlset", "url", 1<<20, func(location string) bool {
 		match := catalogDetail.FindStringSubmatch(catalogPath(location))

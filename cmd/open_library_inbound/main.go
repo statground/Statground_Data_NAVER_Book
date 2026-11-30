@@ -208,7 +208,10 @@ func allowedSource(url *url.URL) bool {
 		(host == "openlibrary.org" || host == "archive.org" || strings.HasSuffix(host, ".archive.org"))
 }
 
-func capture(dir, input string, probe bool) error {
+func capture(dir, input, requestedSitemap string, probe bool) error {
+	if requestedSitemap != "" && !catalogPart.MatchString(requestedSitemap) {
+		return fmt.Errorf("invalid book sitemap path")
+	}
 	seen, err := candidates(input)
 	if err != nil {
 		return err
@@ -269,8 +272,11 @@ func capture(dir, input string, probe bool) error {
 		RequestedISBNs: make([]string, 0, len(seen)), MatchedISBNs: []string{},
 		CollectorCommit: collectorProvenance().SourceCommit,
 	}
-	address, catalogISBNs, err := currentCatalogISBNs(snapshotDate)
+	address, catalogISBNs, err := currentCatalogISBNs(snapshotDate, requestedSitemap)
 	if err != nil {
+		if requestedSitemap != "" {
+			return fmt.Errorf("explicit book sitemap: %w", err)
+		}
 		report.CatalogSample = "unavailable"
 	} else {
 		report.CatalogSample, report.CatalogSource, report.CatalogISBNs = "sampled", address, len(catalogISBNs)
@@ -336,6 +342,7 @@ func main() {
 	showProvenance := flag.Bool("provenance", false, "print machine-readable collector provenance and exit")
 	probe := flag.Bool("probe", false, "verify a small source prefix without capturing editions")
 	isbns := flag.String("isbns", "", "additional comma-separated ISBNs")
+	sitemap := flag.String("catalog-sitemap", "", "an exact detail sitemap path from the public book index")
 	seed := flag.String("seed", "cmd/open_library_inbound/isbn-seeds.txt", "path to reviewed ISBN candidates")
 	output := flag.String("output", "open-library-inbound", "new directory for capture output")
 	flag.Parse()
@@ -348,7 +355,7 @@ func main() {
 	}
 	data, err := os.ReadFile(*seed)
 	if err == nil {
-		err = capture(*output, string(data)+"\n"+*isbns, *probe)
+		err = capture(*output, string(data)+"\n"+*isbns, *sitemap, *probe)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
