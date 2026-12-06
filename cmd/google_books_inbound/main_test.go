@@ -19,7 +19,7 @@ func TestLookupEmitsOnlyReceiptForExactEdition(t *testing.T) {
 		fmt.Fprint(w, `{"totalItems":2,"items":[{"volumeInfo":{"title":"fixture provider text","industryIdentifiers":[{"type":"ISBN_10","identifier":"0306406152"},{"type":"ISBN_13","identifier":"9780306406157"}]}},{"volumeInfo":{"industryIdentifiers":[{"type":"ISBN_13","identifier":"9781861972712"}]}}]}`)
 	}))
 	defer api.Close()
-	r, err := lookup(context.Background(), api.Client(), api.URL, "0-306-40615-2", "fixture-api-key")
+	r, err := lookup(context.Background(), api.Client(), api.URL, "0-306-40615-2", "fixture-api-key", nil)
 	if err != nil || r.ISBN13 != "9780306406157" || r.ReturnedVolumes != 2 || r.ExactISBNMatches != 1 || len(r.ResponseSHA256) != 64 {
 		t.Fatalf("unexpected receipt: %+v, %v", r, err)
 	}
@@ -39,7 +39,7 @@ func TestLookupRejectsInvalidInputAndRedactsProviderFailure(t *testing.T) {
 		{"9780306406157", "", "GOOGLE_BOOKS_API_KEY is required"},
 		{"9780306406157", "fixture-api-key", "Google Books returned HTTP 429"},
 	} {
-		_, err := lookup(context.Background(), api.Client(), api.URL, tc.isbn, tc.key)
+		_, err := lookup(context.Background(), api.Client(), api.URL, tc.isbn, tc.key, nil)
 		if err == nil || err.Error() != tc.want {
 			t.Fatalf("invalid or unredacted error: %v", err)
 		}
