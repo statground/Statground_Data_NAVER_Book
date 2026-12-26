@@ -36,6 +36,7 @@ const (
 )
 
 var archiveName = regexp.MustCompile(`^ol_dump_editions_(\d{4}-\d{2}-\d{2})\.txt\.gz$`)
+var workKey = regexp.MustCompile(`^/works/OL[0-9]+W$`)
 var editionKey = regexp.MustCompile(`^/books/OL[0-9]+M$`)
 
 type edition struct {
@@ -46,6 +47,7 @@ type edition struct {
 }
 
 type matchedEdition struct {
+	WorkKeys       []string        `json:"work_keys,omitempty"`
 	Provider       string          `json:"provider"`
 	SourceSnapshot string          `json:"source_snapshot"`
 	EditionKey     string          `json:"edition_key"`
@@ -96,11 +98,24 @@ func candidates(text string) (map[string]bool, error) {
 }
 
 func scanDump(source io.Reader, output io.Writer, seen map[string]bool, report *receipt, limit int) error {
+	return scanRows(source, output, seen, report, limit, map[string]bool{}, nil)
+}
+
+func scanRows(source io.Reader, output io.Writer, seen map[string]bool, report *receipt, limit int, captured map[string]bool, before func() error) error {
 	scanner := bufio.NewScanner(source)
 	scanner.Buffer(make([]byte, 64<<10), 16<<20)
 	encoder := json.NewEncoder(output)
-	captured := make(map[string]bool)
+	skip := report.RowsScanned
 	for scanner.Scan() {
+		if skip > 0 {
+			skip--
+			continue
+		}
+		if before != nil {
+			if err := before(); err != nil {
+				return err
+			}
+		}
 		report.RowsScanned++
 		row := scanner.Bytes()
 		columns := bytes.SplitN(row, []byte{'\t'}, 5)
@@ -148,12 +163,30 @@ func scanDump(source io.Reader, output io.Writer, seen map[string]bool, report *
 		}
 		sort.Strings(matches)
 		matches = slices.Compact(matches)
+		var keys []string
+		if before != nil {
+			var relations struct {
+				Works []struct {
+					Key string `json:"key"`
+				} `json:"works"`
+			}
+			if json.Unmarshal(columns[4], &relations) != nil {
+				return fmt.Errorf("invalid work reference")
+			}
+			for _, w := range relations.Works {
+				if !workKey.MatchString(w.Key) {
+					return fmt.Errorf("invalid work key")
+				}
+				keys = append(keys, w.Key)
+			}
+			sort.Strings(keys)
+		}
 		digest := sha256.Sum256(row)
 		if err := encoder.Encode(matchedEdition{
 			Provider: report.Provider, SourceSnapshot: report.SnapshotDate, EditionKey: record.Key,
 			Revision: revision, LastModified: string(columns[3]), MatchedISBN13: matches,
 			SourceSHA256: hex.EncodeToString(digest[:]), SourceRow: row,
-			SourceRecord: json.RawMessage(columns[4]),
+			SourceRecord: json.RawMessage(columns[4]), WorkKeys: slices.Compact(keys),
 		}); err != nil {
 			return err
 		}
@@ -161,7 +194,7 @@ func scanDump(source io.Reader, output io.Writer, seen map[string]bool, report *
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	if report.RowsScanned == 0 || limit > 0 {
+	if report.RowsScanned == 0 || skip != 0 || limit > 0 {
 		return fmt.Errorf("editions dump ended before the expected rows were read")
 	}
 	return nil
@@ -301,7 +334,15 @@ func main() {
 	isbns := flag.String("isbns", "", "additional comma-separated ISBNs")
 	seed := flag.String("seed", "cmd/open_library_inbound/isbn-seeds.txt", "path to reviewed ISBN candidates")
 	output := flag.String("output", "open-library-inbound", "new directory for capture output")
+	local := flag.Bool("verified-local", false, "process the owner-staged archive and manifest under output")
 	flag.Parse()
+	if *local {
+		if err := localDump(*output); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	data, err := os.ReadFile(*seed)
 	if err == nil {
 		err = capture(*output, string(data)+"\n"+*isbns, *probe)
