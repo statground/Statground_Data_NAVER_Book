@@ -10,8 +10,6 @@ on:
         description: ISBN for one public Google Books lookup
         type: string
         required: true
-  schedule:
-    - cron: '11 3 * * *'
 
 permissions:
   contents: read

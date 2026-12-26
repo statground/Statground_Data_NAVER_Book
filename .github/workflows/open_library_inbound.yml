@@ -16,8 +16,6 @@ on:
         type: boolean
         default: false
         description: Check 100 real dump rows without collecting
-  schedule:
-    - cron: '37 2 8 * *'
 
 permissions:
   contents: read
